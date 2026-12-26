@@ -1,0 +1,783 @@
+/// `cron`: pure-Blood 5-field cron expression parser and UTC next-run calculator.
+///
+/// No capabilities, no clock access, no FFI. Callers pass UTC epoch seconds.
+/// Day-of-month and day-of-week combine with Vixie cron rules: when neither field
+/// starts with `*`, a day matches if either field matches (union); otherwise both
+/// must match.
+///
+/// Weekday numbers are 0 = Sunday .. 6 = Saturday, and 7 is Sunday.
+/// Matching is at minute resolution. `Schedule.next_after` returns the UTC epoch
+/// second (a multiple of 60) that starts the first matching minute strictly after
+/// the argument.
+///
+/// `std.Show` renders a `Schedule` as a canonical 5-field expression. Parsing that
+/// text gives back an equal `Schedule`, including the day-field starred flags.
+namespace cron
+
+/// Which part of a cron expression an error refers to.
+@derive(std.Eq, std.Show, Copy)
+pub enum Field {
+    /// The whole expression (wrong field count).
+    Expression,
+    /// Minute field (`0..59`).
+    Minute,
+    /// Hour field (`0..23`).
+    Hour,
+    /// Day-of-month field (`1..31`).
+    DayOfMonth,
+    /// Month field (`1..12`, or `JAN`..`DEC`).
+    Month,
+    /// Day-of-week field (`0..7`, or `SUN`..`SAT`).
+    DayOfWeek,
+}
+
+/// Category of a parse error returned by `cron.parse`.
+@derive(std.Eq, std.Show, Copy)
+pub enum ErrorKind {
+    /// The expression does not have exactly five fields.
+    FieldCount,
+    /// Malformed token: empty list item, stray character, empty range bound,
+    /// step on a single value, bad step digits, extra `/` or `-`, or `*` in a range.
+    Syntax,
+    /// A month or day-of-week name is not one of `JAN`..`DEC` / `SUN`..`SAT`.
+    UnknownName,
+    /// A number is outside the field's allowed range, or step digits overflow `u64`.
+    OutOfRange,
+    /// A range has its start greater than its end.
+    ReversedRange,
+    /// A step is zero.
+    StepZero,
+}
+
+/// Structured parse failure: what failed, in which field, and at which byte offset in the input.
+@derive(std.Eq, std.Show, Copy)
+pub struct Error {
+    /// Failure category.
+    pub kind: ErrorKind,
+    /// Field where the failure occurred.
+    pub field: Field,
+    /// Zero-based byte offset of the offending byte or sub-token: an out-of-range
+    /// atom, a stray `/` or `-`, an empty list item, or for `FieldCount` the extra
+    /// token start (or input length when fewer than five fields are present).
+    pub at: u64,
+}
+
+/// Parsed 5-field cron schedule.
+///
+/// Two schedules are equal when they match the same fields and carry the same
+/// day-field starred flags. Month and weekday names normalize to their numbers.
+/// `std.Show` renders the canonical expression, for example `0 0 */15 * 1-5`.
+@derive(std.Eq, std.Hash, Copy)
+pub struct Schedule {
+    priv minutes: u64,
+    priv hours: u32,
+    priv days: u32,
+    priv months: u16,
+    priv weekdays: u8,
+    priv dom_star: bool,
+    priv dow_star: bool,
+}
+
+impl std.Show for Schedule {
+    fn show(s: Self, mut out: str) {
+        show_schedule(s, mut out)
+    }
+}
+
+// Bits 0..59 for minutes, 0..23 for hours, 1..31 for days, 1..12 for months, 0..6 for weekdays.
+priv const ALL_MINUTES: u64 = 0x0fff_ffff_ffff_ffffu64
+priv const ALL_HOURS: u64 = 0x00ff_ffffu64
+priv const ALL_DAYS: u64 = 0xffff_fffeu64
+priv const ALL_MONTHS: u64 = 0x1ffeu64
+priv const ALL_WEEKDAYS: u64 = 0x7fu64
+// Days 1..29 exist in every month in some year (Feb 29 in leap years).
+priv const DAYS_1_TO_29: u64 = 0x3fff_fffeu64
+// Months with at least 30 days: all except February (bit 2).
+priv const MONTHS_WITH_30: u64 = 0x1ffau64
+// Months with 31 days: Jan, Mar, May, Jul, Aug, Oct, Dec.
+priv const MONTHS_WITH_31: u64 = 0x15aau64
+
+priv const MINUTES_PER_DAY: i64 = 1440i64
+priv const SECS_PER_MINUTE: i64 = 60i64
+// A proleptic Gregorian cycle is 146,097 days. We search one extra day so the
+// partial first day can never hide the only matching date pattern.
+priv const CYCLE_DAYS: i64 = 146_097i64
+// Largest minute index whose start second still fits in `i64`.
+priv const MAX_MINUTE_INDEX: i64 = 153_722_867_280_912_930i64
+// Smallest minute index whose start second still fits in `i64`.
+priv const MIN_MINUTE_INDEX: i64 = -153_722_867_280_912_930i64
+// Day numbers that contain MAX_MINUTE_INDEX and MIN_MINUTE_INDEX.
+priv const MAX_DAY: i64 = 106_751_991_167_300i64
+priv const MIN_DAY: i64 = -106_751_991_167_301i64
+
+@derive(Copy)
+priv struct Spec {
+    priv field: Field,
+    priv min: u64,
+    priv max: u64,
+    priv star_max: u64,
+    priv all: u64,
+    priv names: bool,
+}
+
+@derive(Copy)
+priv struct Parsed {
+    priv mask: u64,
+    priv star: bool,
+}
+
+/// Parses a 5-field cron expression: `minute hour day-of-month month day-of-week`.
+///
+/// Each field accepts `*`, `*/step`, `a`, `a-b`, `a-b/step`, and comma lists of those.
+/// `a/step` is rejected with `ErrorKind.Syntax`. Month names `JAN`..`DEC` and
+/// weekday names `SUN`..`SAT` are case-insensitive. `7` means Sunday.
+/// Fields are separated by ASCII space, tab, carriage return, or newline.
+/// Numeric atoms saturate while parsing and fail `ErrorKind.OutOfRange` if outside
+/// the field range; a step whose digits exceed `std.u64.MAX` also fails `OutOfRange`.
+///
+/// Calendar-impossible expressions such as `0 0 31 2 *` parse without error;
+/// `Schedule.is_impossible` reports them, and `Schedule.next_after`,
+/// `Schedule.previous_before`, and `Schedule.upcoming` return `None` / empty.
+pub fn parse(expr: str) -> Schedule fails { Error } {
+    let b: [u8] = expr
+    let n: u64 = b.len
+    let starts: [u64; 5] = [0; 5]
+    let ends: [u64; 5] = [0; 5]
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && is_ws(b[pos]) {
+            pos = pos + 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let tok_start: u64 = pos
+        while pos < n && !is_ws(b[pos]) {
+            pos = pos + 1u64
+        }
+        if count >= 5u64 {
+            fail Error { kind: ErrorKind.FieldCount, field: Field.Expression, at: tok_start }
+        }
+        starts[count] = tok_start
+        ends[count] = pos
+        count = count + 1u64
+    }
+    if count != 5u64 {
+        fail Error { kind: ErrorKind.FieldCount, field: Field.Expression, at: n }
+    }
+    let minute_f: Parsed = parse_field(b, starts[0], ends[0], spec_of(Field.Minute))?
+    let hour_f: Parsed = parse_field(b, starts[1], ends[1], spec_of(Field.Hour))?
+    let dom_f: Parsed = parse_field(b, starts[2], ends[2], spec_of(Field.DayOfMonth))?
+    let month_f: Parsed = parse_field(b, starts[3], ends[3], spec_of(Field.Month))?
+    let dow_f: Parsed = parse_field(b, starts[4], ends[4], spec_of(Field.DayOfWeek))?
+    Schedule {
+        minutes: minute_f.mask,
+        hours: hour_f.mask.to_u32(),
+        days: dom_f.mask.to_u32(),
+        months: month_f.mask.to_u16(),
+        weekdays: dow_f.mask.to_u8(),
+        dom_star: dom_f.star,
+        dow_star: dow_f.star,
+    }
+}
+
+/// Returns whether the UTC minute that contains `epoch` matches the schedule.
+/// Every second inside a matching minute returns `true`.
+pub fn Schedule.matches_at(s: Schedule, epoch: i64) -> bool {
+    let minute_index: i64 = std.i64.div_floor(epoch, SECS_PER_MINUTE)
+    let minute_of_day: i64 = std.i64.rem_floor(minute_index, MINUTES_PER_DAY)
+    let minute: i64 = minute_of_day % 60i64
+    if !has_bit(s.minutes, minute) {
+        return false
+    }
+    let hour: i64 = minute_of_day / 60i64
+    if !has_bit(s.hours.to_u64(), hour) {
+        return false
+    }
+    let day: i64 = std.i64.div_floor(minute_index, MINUTES_PER_DAY)
+    let (_year, month, dom): (i64, i64, i64) = civil_from_days(day)
+    if !has_bit(s.months.to_u64(), month) {
+        return false
+    }
+    let dow: i64 = weekday_of_day(day)
+    day_matches(s, dom, dow)
+}
+
+/// Returns whether the civil date-time `dt` matches the schedule.
+/// Uses `dt.date` and `dt.time.hour`/`dt.time.minute`; seconds and nanoseconds are
+/// ignored. `std.time.DateTime` carries no time zone, so convert local time to UTC
+/// before calling this.
+pub fn Schedule.matches(s: Schedule, dt: std.time.DateTime) -> bool {
+    if !has_bit(s.minutes, dt.time.minute.to_i64()) {
+        return false
+    }
+    if !has_bit(s.hours.to_u64(), dt.time.hour.to_i64()) {
+        return false
+    }
+    if !has_bit(s.months.to_u64(), dt.date.month.to_i64()) {
+        return false
+    }
+    let dom: i64 = dt.date.day.to_i64()
+    let dow: i64 = weekday_number(std.time.weekday(dt.date))
+    day_matches(s, dom, dow)
+}
+
+/// Returns true when no calendar date can ever match the schedule (for example
+/// `0 0 31 2 *` or `0 0 31 4,6,9,11 *`).
+/// When both day fields are restricted the Vixie union rule applies; every allowed
+/// month contains every weekday, so such a schedule is always reachable. Otherwise
+/// days 1..29 exist in every month in some year, day 30 needs a month with at least
+/// 30 days, and day 31 needs a 31-day month.
+pub fn Schedule.is_impossible(s: Schedule) -> bool {
+    if !s.dom_star && !s.dow_star {
+        return false
+    }
+    let days: u64 = s.days.to_u64()
+    let months: u64 = s.months.to_u64()
+    if (days & DAYS_1_TO_29) != 0u64 {
+        return false
+    }
+    if (days & (1u64 << 30u64)) != 0u64 && (months & MONTHS_WITH_30) != 0u64 {
+        return false
+    }
+    if (days & (1u64 << 31u64)) != 0u64 && (months & MONTHS_WITH_31) != 0u64 {
+        return false
+    }
+    true
+}
+
+/// Returns the start second (a multiple of 60) of the first matching UTC minute
+/// strictly after `after`, or `Option.None` when no matching date exists in a
+/// 400-year Gregorian cycle (for example `0 0 31 2 *`) or the next match would
+/// exceed `std.i64.MAX`.
+pub fn Schedule.next_after(s: Schedule, after: i64) -> Option<i64> {
+    if s.is_impossible() {
+        return Option.None
+    }
+    // First minute that starts strictly after `after`.
+    let start_minute: i64 = std.i64.div_floor(after, SECS_PER_MINUTE) + 1i64
+    if start_minute > MAX_MINUTE_INDEX {
+        return Option.None
+    }
+    let day: i64 = std.i64.div_floor(start_minute, MINUTES_PER_DAY)
+    let first_mod: i64 = std.i64.rem_floor(start_minute, MINUTES_PER_DAY)
+    let searched: i64 = 0i64
+    while searched <= CYCLE_DAYS && day <= MAX_DAY {
+        let (_year, month, dom): (i64, i64, i64) = civil_from_days(day)
+        let dow: i64 = weekday_of_day(day)
+        if has_bit(s.months.to_u64(), month) && day_matches(s, dom, dow) {
+            let mod: i64 = if searched == 0i64 { first_mod } else { 0i64 }
+            let found: Option<i64> = first_time_index(s, day, mod)
+            match found {
+                Option.Some(idx) => return Option.Some(idx * SECS_PER_MINUTE),
+                Option.None => {}
+            }
+        }
+        day = day + 1i64
+        searched = searched + 1i64
+    }
+    Option.None
+}
+
+/// Returns the start second (a multiple of 60) of the last matching UTC minute
+/// strictly before `before`, or `Option.None` when no matching date exists in a
+/// 400-year Gregorian cycle (for example `0 0 31 2 *`) or the previous match
+/// would be below `std.i64.MIN`.
+pub fn Schedule.previous_before(s: Schedule, before: i64) -> Option<i64> {
+    if before == std.i64.MIN || s.is_impossible() {
+        return Option.None
+    }
+    // Largest minute index whose start second is strictly below `before`.
+    let start_minute: i64 = std.i64.div_floor(before - 1i64, SECS_PER_MINUTE)
+    if start_minute < MIN_MINUTE_INDEX {
+        return Option.None
+    }
+    let day: i64 = std.i64.div_floor(start_minute, MINUTES_PER_DAY)
+    let first_mod: i64 = std.i64.rem_floor(start_minute, MINUTES_PER_DAY)
+    let searched: i64 = 0i64
+    while searched <= CYCLE_DAYS && day >= MIN_DAY {
+        let (_year, month, dom): (i64, i64, i64) = civil_from_days(day)
+        let dow: i64 = weekday_of_day(day)
+        if has_bit(s.months.to_u64(), month) && day_matches(s, dom, dow) {
+            let mod: i64 = if searched == 0i64 { first_mod } else { MINUTES_PER_DAY - 1i64 }
+            let found: Option<i64> = last_time_index(s, day, mod)
+            match found {
+                Option.Some(idx) => return Option.Some(idx * SECS_PER_MINUTE),
+                Option.None => {}
+            }
+        }
+        day = day - 1i64
+        searched = searched + 1i64
+    }
+    Option.None
+}
+
+/// Returns up to `count` matching start seconds strictly after `after`, in
+/// ascending order. Each value is a multiple of 60 and satisfies `matches_at`.
+/// The result is shorter than `count` when the schedule has no more matches
+/// (`Option.None` from `next_after`, for example `0 0 31 2 *` or near `std.i64.MAX`).
+pub fn Schedule.upcoming(s: Schedule, after: i64, count: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    let cursor: i64 = after
+    let i: u64 = 0u64
+    while i < count {
+        match s.next_after(cursor) {
+            Option.Some(next) => {
+                out.push(next)
+                cursor = next
+            },
+            Option.None => break (),
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Finds the minute index on `day` at or after minute-of-day `from` whose hour and
+/// minute masks match, or `Option.None` if the day has no such time within `i64`.
+priv fn first_time_index(s: Schedule, day: i64, from: i64) -> Option<i64> {
+    let md: i64 = from
+    while md < MINUTES_PER_DAY {
+        let hour: i64 = md / 60i64
+        let minute: i64 = md % 60i64
+        if has_bit(s.hours.to_u64(), hour) && has_bit(s.minutes, minute) {
+            let idx: i64 = day * MINUTES_PER_DAY + md
+            if idx > MAX_MINUTE_INDEX {
+                return Option.None
+            }
+            return Option.Some(idx)
+        }
+        md = md + 1i64
+    }
+    Option.None
+}
+
+/// Finds the minute index on `day` at or before minute-of-day `from` whose hour and
+/// minute masks match, or `Option.None` if the day has no such time within `i64`.
+priv fn last_time_index(s: Schedule, day: i64, from: i64) -> Option<i64> {
+    let md: i64 = from
+    while md >= 0i64 {
+        let hour: i64 = md / 60i64
+        let minute: i64 = md % 60i64
+        if has_bit(s.hours.to_u64(), hour) && has_bit(s.minutes, minute) {
+            let idx: i64 = day * MINUTES_PER_DAY + md
+            if idx < MIN_MINUTE_INDEX {
+                return Option.None
+            }
+            return Option.Some(idx)
+        }
+        md = md - 1i64
+    }
+    Option.None
+}
+
+@inline
+priv fn has_bit(mask: u64, i: i64) -> bool {
+    ((mask >> i.to_u64()) & 1u64) != 0u64
+}
+
+/// Vixie cron day rule: when both day fields are restricted (neither starts with `*`),
+/// day-of-month and day-of-week are ORed; otherwise they are ANDed.
+priv fn day_matches(s: Schedule, dom: i64, dow: i64) -> bool {
+    let dom_hit: bool = has_bit(s.days.to_u64(), dom)
+    let dow_hit: bool = has_bit(s.weekdays.to_u64(), dow)
+    if !s.dom_star && !s.dow_star {
+        dom_hit || dow_hit
+    } else {
+        dom_hit && dow_hit
+    }
+}
+
+/// 0 = Sunday .. 6 = Saturday. 1970-01-01 (day 0) was a Thursday.
+priv fn weekday_of_day(day: i64) -> i64 {
+    std.i64.rem_floor(day + 4i64, 7i64)
+}
+
+/// Maps `std.time.Weekday` to the same 0 = Sunday .. 6 = Saturday numbering.
+priv fn weekday_number(w: std.time.Weekday) -> i64 {
+    match w {
+        std.time.Weekday.Sun => 0i64,
+        std.time.Weekday.Mon => 1i64,
+        std.time.Weekday.Tue => 2i64,
+        std.time.Weekday.Wed => 3i64,
+        std.time.Weekday.Thu => 4i64,
+        std.time.Weekday.Fri => 5i64,
+        std.time.Weekday.Sat => 6i64,
+    }
+}
+
+/// Days from 1970-01-01 to the proleptic Gregorian date `(year, month, day)`.
+/// Uses Hinnant's civil algorithm in `i64`; valid for every day reached by an
+/// `i64` minute index.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = std.i64.div_floor(y, 400i64)
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = (month + 9i64) % 12i64
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Proleptic Gregorian date `(year, month, day)` at `z` days from 1970-01-01.
+/// Uses Hinnant's civil algorithm in `i64`; valid for every day reached by an
+/// `i64` minute index.
+priv fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z: i64 = z0 + 719_468i64
+    let era: i64 = std.i64.div_floor(z, 146_097i64)
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year: i64 = if month <= 2i64 { y + 1i64 } else { y }
+    (year, month, day)
+}
+
+@inline
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn spec_of(field: Field) -> Spec {
+    match field {
+        Field.Minute => Spec { field, min: 0u64, max: 59u64, star_max: 59u64, all: ALL_MINUTES, names: false },
+        Field.Hour => Spec { field, min: 0u64, max: 23u64, star_max: 23u64, all: ALL_HOURS, names: false },
+        Field.DayOfMonth => Spec { field, min: 1u64, max: 31u64, star_max: 31u64, all: ALL_DAYS, names: false },
+        Field.Month => Spec { field, min: 1u64, max: 12u64, star_max: 12u64, all: ALL_MONTHS, names: true },
+        Field.DayOfWeek => Spec { field, min: 0u64, max: 7u64, star_max: 6u64, all: ALL_WEEKDAYS, names: true },
+        Field.Expression => Spec { field, min: 0u64, max: 0u64, star_max: 0u64, all: 0u64, names: false },
+    }
+}
+
+priv fn parse_field(b: [u8], lo: u64, hi: u64, spec: Spec) -> Parsed fails { Error } {
+    // Vixie DOM_STAR / DOW_STAR: set when the first byte of the field is `*`.
+    let star: bool = b[lo] == '*'
+    let mask: u64 = 0u64
+    let pos: u64 = lo
+    loop {
+        let comma: u64 = pos
+        while comma < hi && b[comma] != ',' {
+            comma = comma + 1u64
+        }
+        mask = mask | parse_item(b, pos, comma, spec)?
+        if comma >= hi {
+            break ()
+        }
+        pos = comma + 1u64
+    }
+    Parsed { mask, star }
+}
+
+priv fn parse_item(b: [u8], lo: u64, hi: u64, spec: Spec) -> u64 fails { Error } {
+    if lo >= hi {
+        fail Error { kind: ErrorKind.Syntax, field: spec.field, at: lo }
+    }
+    let slash: u64 = hi
+    let dash: u64 = hi
+    let extra_dash: u64 = hi
+    let i: u64 = lo
+    while i < hi {
+        let c: u8 = b[i]
+        if c == '/' {
+            if slash < hi || i == lo {
+                fail Error { kind: ErrorKind.Syntax, field: spec.field, at: i }
+            }
+            slash = i
+        } else if c == '-' && slash == hi {
+            if dash == hi {
+                dash = i
+            } else if extra_dash == hi {
+                extra_dash = i
+            }
+        }
+        i = i + 1u64
+    }
+    let base_hi: u64 = slash
+    let has_step: bool = slash < hi
+    let is_star: bool = base_hi - lo == 1u64 && b[lo] == '*'
+    if dash < base_hi {
+        if dash == lo {
+            fail Error { kind: ErrorKind.Syntax, field: spec.field, at: lo }
+        }
+        if dash + 1u64 >= base_hi {
+            fail Error { kind: ErrorKind.Syntax, field: spec.field, at: dash }
+        }
+        if extra_dash < base_hi {
+            fail Error { kind: ErrorKind.Syntax, field: spec.field, at: extra_dash }
+        }
+        let start: u64 = parse_atom(b, lo, dash, spec)?
+        let end: u64 = parse_atom(b, dash + 1u64, base_hi, spec)?
+        if start > end {
+            fail Error { kind: ErrorKind.ReversedRange, field: spec.field, at: lo }
+        }
+        let step: u64 = if has_step { parse_step(b, slash + 1u64, hi, spec)? } else { 1u64 }
+        return stepped_mask(spec, start, end, step)
+    }
+    if is_star {
+        if !has_step {
+            return spec.all
+        }
+        let step: u64 = parse_step(b, slash + 1u64, hi, spec)?
+        return stepped_mask(spec, spec.min, spec.star_max, step)
+    }
+    let value: u64 = parse_atom(b, lo, base_hi, spec)?
+    if has_step {
+        // The supported grammar is `*/step` and `a-b/step`; `a/step` is rejected.
+        fail Error { kind: ErrorKind.Syntax, field: spec.field, at: slash }
+    }
+    bit_of(spec, value)
+}
+
+priv fn parse_atom(b: [u8], lo: u64, hi: u64, spec: Spec) -> u64 fails { Error } {
+    if lo >= hi {
+        fail Error { kind: ErrorKind.Syntax, field: spec.field, at: lo }
+    }
+    let c0: u8 = b[lo]
+    if c0 >= '0' && c0 <= '9' {
+        let val: u64 = 0u64
+        let i: u64 = lo
+        while i < hi {
+            let c: u8 = b[i]
+            if c < '0' || c > '9' {
+                fail Error { kind: ErrorKind.Syntax, field: spec.field, at: i }
+            }
+            val = std.u64.saturating_add(std.u64.saturating_mul(val, 10u64), (c - '0').to_u64())
+            i = i + 1u64
+        }
+        if val < spec.min || val > spec.max {
+            fail Error { kind: ErrorKind.OutOfRange, field: spec.field, at: lo }
+        }
+        return val
+    }
+    let lower: u8 = c0 | 0x20u8
+    if spec.names && lower >= 'a' && lower <= 'z' {
+        let named: Option<u64> = if spec.field is Field.Month {
+            month_name(b, lo, hi)
+        } else {
+            weekday_name(b, lo, hi)
+        }
+        match named {
+            Option.Some(v) => return v,
+            Option.None => fail Error { kind: ErrorKind.UnknownName, field: spec.field, at: lo },
+        }
+    }
+    fail Error { kind: ErrorKind.Syntax, field: spec.field, at: lo }
+}
+
+priv fn parse_step(b: [u8], lo: u64, hi: u64, spec: Spec) -> u64 fails { Error } {
+    if lo >= hi {
+        fail Error { kind: ErrorKind.Syntax, field: spec.field, at: lo }
+    }
+    let val: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            fail Error { kind: ErrorKind.Syntax, field: spec.field, at: i }
+        }
+        let digit: u64 = (c - '0').to_u64()
+        // Reject digits that would push the step past std.u64.MAX.
+        if val > (18_446_744_073_709_551_615u64 - digit) / 10u64 {
+            fail Error { kind: ErrorKind.OutOfRange, field: spec.field, at: lo }
+        }
+        val = val * 10u64 + digit
+        i = i + 1u64
+    }
+    if val == 0u64 {
+        fail Error { kind: ErrorKind.StepZero, field: spec.field, at: lo }
+    }
+    val
+}
+
+@inline
+priv fn bit_of(spec: Spec, v: u64) -> u64 {
+    if spec.field is Field.DayOfWeek && v == 7u64 { 1u64 } else { 1u64 << v }
+}
+
+priv fn stepped_mask(spec: Spec, start: u64, end: u64, step: u64) -> u64 {
+    let mask: u64 = 0u64
+    let v: u64 = start
+    while v <= end {
+        mask = mask | bit_of(spec, v)
+        if end - v < step {
+            break
+        }
+        v = v + step
+    }
+    mask
+}
+
+@inline
+priv fn name_key(b: [u8], lo: u64, hi: u64) -> Option<u32> {
+    if hi - lo != 3u64 {
+        return Option.None
+    }
+    let c0: u32 = (b[lo] | 0x20u8).to_u32()
+    let c1: u32 = (b[lo + 1u64] | 0x20u8).to_u32()
+    let c2: u32 = (b[lo + 2u64] | 0x20u8).to_u32()
+    Option.Some(c0 | (c1 << 8u32) | (c2 << 16u32))
+}
+
+priv fn month_name(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    match name_key(b, lo, hi) {
+        Option.Some(w) => match w {
+            0x006e616au32 => Option.Some(1u64),
+            0x00626566u32 => Option.Some(2u64),
+            0x0072616du32 => Option.Some(3u64),
+            0x00727061u32 => Option.Some(4u64),
+            0x0079616du32 => Option.Some(5u64),
+            0x006e756au32 => Option.Some(6u64),
+            0x006c756au32 => Option.Some(7u64),
+            0x00677561u32 => Option.Some(8u64),
+            0x00706573u32 => Option.Some(9u64),
+            0x0074636fu32 => Option.Some(10u64),
+            0x00766f6eu32 => Option.Some(11u64),
+            0x00636564u32 => Option.Some(12u64),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn weekday_name(b: [u8], lo: u64, hi: u64) -> Option<u64> {
+    match name_key(b, lo, hi) {
+        Option.Some(w) => match w {
+            0x006e7573u32 => Option.Some(0u64),
+            0x006e6f6du32 => Option.Some(1u64),
+            0x00657574u32 => Option.Some(2u64),
+            0x00646577u32 => Option.Some(3u64),
+            0x00756874u32 => Option.Some(4u64),
+            0x00697266u32 => Option.Some(5u64),
+            0x00746173u32 => Option.Some(6u64),
+            _ => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Show
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn next_bit(mask: u64, from: u8) -> u8 {
+    let shift: u64 = from.to_u64()
+    if shift >= 64u64 {
+        return 64u8
+    }
+    let shifted: u64 = mask >> shift
+    if shifted == 0u64 {
+        64u8
+    } else {
+        (shift + shifted.trailing_zeros()).to_u8()
+    }
+}
+
+/// Pushes `mask` as comma-separated ranges (`1,3-5,9`). When `allow_star` is true
+/// and `mask` covers `full_mask`, pushes `*` instead.
+priv fn push_mask_field(mask: u64, full_mask: u64, min_val: u64, max_val: u64, allow_star: bool, mut out: str) {
+    if allow_star && mask == full_mask {
+        out.push_byte('*')
+        return
+    }
+    let first_run: bool = true
+    let v: u64 = min_val
+    while v <= max_val {
+        let rs: u8 = next_bit(mask, v.to_u8())
+        if rs == 64u8 {
+            break
+        }
+        let run_start: u64 = rs.to_u64()
+        let shifted: u64 = mask >> run_start
+        let run_len: u64 = (shifted ^ 0xffff_ffff_ffff_ffffu64).trailing_zeros()
+        let run_end: u64 = run_start + run_len - 1u64
+        if !first_run {
+            out.push_byte(',')
+        }
+        first_run = false
+        out.push_u64(run_start)
+        if run_end > run_start {
+            out.push_byte('-')
+            out.push_u64(run_end)
+        }
+        v = run_end + 1u64
+    }
+}
+
+/// Returns the step when `mask` is the exact arithmetic progression starting at
+/// `min_val` (`min`, `min+step`, ...), including the single-value case
+/// (`max_val - min_val + 1`). Returns 0 otherwise.
+priv fn uniform_step(mask: u64, min_val: u64, max_val: u64) -> u64 {
+    if ((mask >> min_val) & 1u64) == 0u64 {
+        return 0u64
+    }
+    let second: u8 = next_bit(mask, (min_val + 1u64).to_u8())
+    if second == 64u8 {
+        return max_val - min_val + 1u64
+    }
+    let step: u64 = second.to_u64() - min_val
+    let built: u64 = 0u64
+    let v: u64 = min_val
+    while v <= max_val {
+        built = built | (1u64 << v)
+        if max_val - v < step {
+            break
+        }
+        v = v + step
+    }
+    if built == mask { step } else { 0u64 }
+}
+
+/// Pushes a field whose first byte must stay `*` (preserving the Vixie starred flag).
+/// Emits `*/step` for a uniform progression; otherwise emits `*/span` (which selects
+/// only `min_val`) and the remaining bits as ranges.
+priv fn push_star_field(mask: u64, min_val: u64, max_val: u64, step: u64, mut out: str) {
+    out.push("*/")
+    if step != 0u64 {
+        out.push_u64(step)
+        return
+    }
+    out.push_u64(max_val - min_val + 1u64)
+    let rest: u64 = mask & ~(1u64 << min_val)
+    if rest != 0u64 {
+        out.push_byte(',')
+        push_mask_field(rest, 0u64, min_val, max_val, false, mut out)
+    }
+}
+
+/// Pushes a day-of-month or day-of-week field. A starred field always starts with
+/// `*`; a non-starred field is always a range list, even when it covers every value.
+priv fn push_day_field(mask: u64, full: u64, star: bool, min_val: u64, max_val: u64, mut out: str) {
+    if !star {
+        push_mask_field(mask, full, min_val, max_val, false, mut out)
+        return
+    }
+    if mask == full {
+        out.push_byte('*')
+        return
+    }
+    let step: u64 = uniform_step(mask, min_val, max_val)
+    if step != 0u64 || ((mask >> min_val) & 1u64) != 0u64 {
+        push_star_field(mask, min_val, max_val, step, mut out)
+    } else {
+        // Unreachable for parsed schedules: a field that starts with `*` contains its
+        // minimum value unless it covers the full range.
+        push_mask_field(mask, full, min_val, max_val, false, mut out)
+    }
+}
+
+priv fn show_schedule(s: Schedule, mut out: str) {
+    push_mask_field(s.minutes, ALL_MINUTES, 0u64, 59u64, true, mut out)
+    out.push_byte(' ')
+    push_mask_field(s.hours.to_u64(), ALL_HOURS, 0u64, 23u64, true, mut out)
+    out.push_byte(' ')
+    push_day_field(s.days.to_u64(), ALL_DAYS, s.dom_star, 1u64, 31u64, mut out)
+    out.push_byte(' ')
+    push_mask_field(s.months.to_u64(), ALL_MONTHS, 1u64, 12u64, true, mut out)
+    out.push_byte(' ')
+    push_day_field(s.weekdays.to_u64(), ALL_WEEKDAYS, s.dow_star, 0u64, 6u64, mut out)
+}

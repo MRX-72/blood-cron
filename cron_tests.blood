@@ -1,0 +1,702 @@
+/// Tests for the `cron` package.
+namespace cron
+
+priv fn parse_err(expr: str) -> Option<Error> {
+    try {
+        let _ = parse(expr)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+priv fn try_parse(expr: str) -> Option<Schedule> {
+    try {
+        Option.Some(parse(expr)?)
+    } catch {
+        Error { .. } => Option.None,
+    }
+}
+
+priv fn expect_err(expr: str, kind: ErrorKind, field: Field, at: u64) {
+    match parse_err(expr) {
+        Option.Some(e) => {
+            assert e.kind == kind
+            assert e.field == field
+            assert e.at == at
+        },
+        Option.None => {
+            assert false
+        },
+    }
+}
+
+priv fn pick_minute(k: u64) -> str {
+    match k {
+        0u64 => "*",
+        1u64 => "0",
+        2u64 => "30",
+        3u64 => "*/15",
+        4u64 => "5-45/10",
+        _ => "0,15,30,45",
+    }
+}
+
+priv fn pick_hour(k: u64) -> str {
+    match k {
+        0u64 => "*",
+        1u64 => "0",
+        2u64 => "12",
+        3u64 => "9-17",
+        4u64 => "*/6",
+        _ => "23",
+    }
+}
+
+priv fn pick_dom(k: u64) -> str {
+    match k {
+        0u64 => "*",
+        1u64 => "1",
+        2u64 => "15",
+        3u64 => "29",
+        4u64 => "31",
+        5u64 => "1-7",
+        6u64 => "*/10",
+        _ => "10,20",
+    }
+}
+
+priv fn pick_month(k: u64) -> str {
+    match k {
+        0u64 => "*",
+        1u64 => "2",
+        2u64 => "1-6",
+        3u64 => "JAN-MAR",
+        4u64 => "DEC",
+        5u64 => "*/3",
+        _ => "4,8,12",
+    }
+}
+
+priv fn pick_dow(k: u64) -> str {
+    match k {
+        0u64 => "*",
+        1u64 => "MON-FRI",
+        2u64 => "SUN",
+        3u64 => "7",
+        4u64 => "1,3,5",
+        5u64 => "*/2",
+        _ => "5-7",
+    }
+}
+
+test "civil calendar anchors" {
+    assert days_from_civil(1970i64, 1i64, 1i64) == 0i64
+    assert days_from_civil(2000i64, 1i64, 1i64) == 10957i64
+    assert days_from_civil(2024i64, 3i64, 4i64) == 19786i64
+    assert days_from_civil(0i64, 3i64, 1i64) == -719_468i64
+    let (y0, m0, d0): (i64, i64, i64) = civil_from_days(0i64)
+    assert y0 == 1970i64 && m0 == 1i64 && d0 == 1i64
+    let (y1, m1, d1): (i64, i64, i64) = civil_from_days(19786i64)
+    assert y1 == 2024i64 && m1 == 3i64 && d1 == 4i64
+    let (y2, m2, d2): (i64, i64, i64) = civil_from_days(-1i64)
+    assert y2 == 1969i64 && m2 == 12i64 && d2 == 31i64
+    let (y3, m3, d3): (i64, i64, i64) = civil_from_days(-719_468i64)
+    assert y3 == 0i64 && m3 == 3i64 && d3 == 1i64
+    // Every day survives a round trip across the 400-year cycle and negative days.
+    let z: i64 = -146_097i64
+    while z <= 146_097i64 {
+        let (y, m, d): (i64, i64, i64) = civil_from_days(z)
+        assert days_from_civil(y, m, d) == z
+        z = z + 1i64
+    }
+}
+
+test "parses fields, steps, lists, and whitespace" {
+    assert parse("  * * * * *  ")? == parse("\t*\t*\t*\t*\t*")?
+    assert parse("*/15 * * * *")? == parse("0,15,30,45 * * * *")?
+    assert parse("10-20/5 * * * *")? == parse("10,15,20 * * * *")?
+    assert parse("0 0 * */3 *")? == parse("0 0 * 1,4,7,10 *")?
+    assert parse("*/100 * * * *")? == parse("0 * * * *")?
+    assert parse("0 0 * * 5-7/2")? == parse("0 0 * * 0,5")?
+    assert parse("00 05 01 09 03")? == parse("0 5 1 9 3")?
+    assert parse("0 0 * * 0-7")? == parse("0 0 * * 0-6")?
+}
+
+test "names are case-insensitive and 7 is Sunday" {
+    assert parse("0 0 1 JAN,jul,DEC *")? == parse("0 0 1 1,7,12 *")?
+    assert parse("0 0 * * SUN,MON-fri")? == parse("0 0 * * 0,1-5")?
+    assert parse("0 0 * * 7")? == parse("0 0 * * 0")?
+    assert parse("0 0 * * 7")? == parse("0 0 * * SUN")?
+    assert parse("0 0 * * 5-7")? == parse("0 0 * * 0,5,6")?
+    assert parse("0 0 * JAN-3 MON-5")? == parse("0 0 * 1-3 1-5")?
+}
+
+test "typed parse errors carry kind, field, and byte offset" {
+    expect_err("", ErrorKind.FieldCount, Field.Expression, 0)
+    expect_err("* * * *", ErrorKind.FieldCount, Field.Expression, 7)
+    expect_err("* * * * * *", ErrorKind.FieldCount, Field.Expression, 10)
+    expect_err("60 * * * *", ErrorKind.OutOfRange, Field.Minute, 0)
+    expect_err("* 24 * * *", ErrorKind.OutOfRange, Field.Hour, 2)
+    expect_err("* * 0 * *", ErrorKind.OutOfRange, Field.DayOfMonth, 4)
+    expect_err("* * * 13 *", ErrorKind.OutOfRange, Field.Month, 6)
+    expect_err("* * * * 8", ErrorKind.OutOfRange, Field.DayOfWeek, 8)
+    expect_err("5-1 * * * *", ErrorKind.ReversedRange, Field.Minute, 0)
+    expect_err("*/0 * * * *", ErrorKind.StepZero, Field.Minute, 2)
+    expect_err("1,,2 * * * *", ErrorKind.Syntax, Field.Minute, 2)
+    expect_err("5/10 * * * *", ErrorKind.Syntax, Field.Minute, 1)
+    expect_err("1-2-3 * * * *", ErrorKind.Syntax, Field.Minute, 3)
+    expect_err("abc * * * *", ErrorKind.Syntax, Field.Minute, 0)
+    expect_err("0 0 * FOO *", ErrorKind.UnknownName, Field.Month, 6)
+    expect_err("0 0 * * FUNDAY", ErrorKind.UnknownName, Field.DayOfWeek, 8)
+    expect_err("1- * * * *", ErrorKind.Syntax, Field.Minute, 1)
+    expect_err("-1 * * * *", ErrorKind.Syntax, Field.Minute, 0)
+    expect_err("*/ * * * *", ErrorKind.Syntax, Field.Minute, 2)
+    expect_err("*/x * * * *", ErrorKind.Syntax, Field.Minute, 2)
+    expect_err("0 0 * JANX *", ErrorKind.UnknownName, Field.Month, 6)
+    // Impossible calendar dates parse; only next_after reports them.
+    let feb31: Schedule = parse("0 0 31 2 *")?
+    assert feb31.next_after(0i64) == Option.None
+}
+
+test "errors show kind, field, and offset" {
+    match parse_err("*/0 * * * *") {
+        Option.Some(e) => {
+            assert e == Error { kind: ErrorKind.StepZero, field: Field.Minute, at: 2 }
+            let shown: str = std.text.show(e)
+            assert std.text.contains(shown, "StepZero")
+            assert std.text.contains(shown, "Minute")
+            assert std.text.contains(shown, "2")
+        },
+        Option.None => assert false,
+    }
+}
+
+test "matches_at works at minute resolution in UTC" {
+    let s: Schedule = parse("30 4 1 * *")?
+    assert s.matches_at(16200i64)
+    assert s.matches_at(16259i64)
+    assert !s.matches_at(16199i64)
+    assert !s.matches_at(16260i64)
+    let dec31: Schedule = parse("0 0 31 12 *")?
+    assert dec31.matches_at(-978_393_600i64)
+    assert dec31.matches_at(-978_393_599i64)
+    assert !dec31.matches_at(-978_393_540i64)
+    let leap: Schedule = parse("0 0 29 2 *")?
+    assert leap.matches_at(1_709_164_800i64)
+    assert !leap.matches_at(1_709_078_400i64)
+    let weekdays: Schedule = parse("*/15 2 * * MON-FRI")?
+    assert weekdays.matches_at(1_709_517_600i64)
+    assert !weekdays.matches_at(1_710_028_800i64)
+}
+
+test "next_after is strictly after and minute aligned" {
+    let every: Schedule = parse("* * * * *")?
+    assert every.next_after(0i64) == Option.Some(60i64)
+    assert every.next_after(59i64) == Option.Some(60i64)
+    assert every.next_after(60i64) == Option.Some(120i64)
+    assert every.next_after(-1i64) == Option.Some(0i64)
+    assert every.next_after(-60i64) == Option.Some(0i64)
+    assert every.next_after(-61i64) == Option.Some(-60i64)
+    assert every.next_after(std.i64.MIN) == Option.Some(-9_223_372_036_854_775_800i64)
+    assert every.next_after(std.i64.MAX) == Option.None
+    assert every.next_after(std.i64.MAX - 60i64) == Option.Some(9_223_372_036_854_775_800i64)
+}
+
+test "next_after handles union, AND, leap days, and negative epochs" {
+    let union_s: Schedule = parse("0 0 15 * MON")?
+    assert union_s.next_after(1_709_251_200i64) == Option.Some(1_709_510_400i64)
+    assert union_s.next_after(1_709_510_400i64) == Option.Some(1_710_115_200i64)
+    assert union_s.next_after(1_710_115_200i64) == Option.Some(1_710_460_800i64)
+    assert union_s.next_after(1_710_460_800i64) == Option.Some(1_710_720_000i64)
+    let dom_only: Schedule = parse("0 0 15 * *")?
+    assert dom_only.next_after(1_709_251_200i64) == Option.Some(1_710_460_800i64)
+    let and_s: Schedule = parse("0 0 */15 * MON")?
+    assert and_s.next_after(1_703_980_800i64) == Option.Some(1_704_067_200i64)
+    let step10: Schedule = parse("0 0 */10 * *")?
+    assert step10.next_after(1_709_251_200i64) == Option.Some(1_710_115_200i64)
+    assert step10.next_after(1_710_115_200i64) == Option.Some(1_710_979_200i64)
+    let even_dow: Schedule = parse("0 0 * * */2")?
+    assert even_dow.next_after(1_709_510_400i64) == Option.Some(1_709_596_800i64)
+    let weekdays: Schedule = parse("*/15 2 * * MON-FRI")?
+    assert weekdays.next_after(1_709_267_400i64) == Option.Some(1_709_517_600i64)
+    let leap: Schedule = parse("0 0 29 2 *")?
+    assert leap.next_after(1_677_628_800i64) == Option.Some(1_709_164_800i64)
+    assert leap.next_after(1_709_164_800i64) == Option.Some(1_835_395_200i64)
+    assert leap.next_after(3_981_398_400i64) == Option.Some(4_233_686_400i64)
+    let sun: Schedule = parse("0 0 * * 7")?
+    assert sun.next_after(1_709_510_400i64) == Option.Some(1_710_028_800i64)
+    let newyear: Schedule = parse("0 0 1 1 *")?
+    assert newyear.next_after(-1i64) == Option.Some(0i64)
+    let dec31: Schedule = parse("0 0 31 12 *")?
+    assert dec31.next_after(-1_000_000_000i64) == Option.Some(-978_393_600i64)
+    assert dec31.next_after(-978_393_601i64) == Option.Some(-978_393_600i64)
+    let daily: Schedule = parse("30 4 1 * *")?
+    assert daily.next_after(1_709_164_800i64) == Option.Some(1_709_267_400i64)
+}
+
+test "impossible dates return None" {
+    let feb31: Schedule = parse("0 0 31 2 *")?
+    assert feb31.next_after(0i64) == Option.None
+    assert feb31.next_after(-1_000_000_000i64) == Option.None
+    let apr31: Schedule = parse("0 0 31 4 *")?
+    assert apr31.next_after(0i64) == Option.None
+    let feb31_and: Schedule = parse("0 0 31 2 */2")?
+    assert feb31_and.next_after(0i64) == Option.None
+    // A restricted day-of-week switches to the union rule, so the schedule is reachable.
+    let feb31_mon: Schedule = parse("0 0 31 2 MON")?
+    assert feb31_mon.next_after(1_706_745_600i64) == Option.Some(1_707_091_200i64)
+}
+
+test "property: next_after returns the earliest matching minute" {
+    verify.property(name: "cron_next_after", seed: 7u64, trials: 256u64, shrink_replays: 512u64) { mut t =>
+        let expr: str = "${pick_minute(t.pick(6u64))} ${pick_hour(t.pick(6u64))} ${pick_dom(t.pick(8u64))} ${pick_month(t.pick(7u64))} ${pick_dow(t.pick(7u64))}"
+        let span: u64 = t.pick(4u64)
+        let after: i64 = if span == 0u64 {
+            t.int_span(-4_000_000_000i64, 4_000_000_000i64)
+        } else if span == 1u64 {
+            t.int_span(-10_000_000_000_000i64, 10_000_000_000_000i64)
+        } else if span == 2u64 {
+            std.draw.signed_i64(mut t)
+        } else {
+            t.int_span(-62_000_000i64, 2_500_000_000i64)
+        }
+        let s: Schedule = match try_parse(expr) {
+            Option.Some(v) => v,
+            Option.None => {
+                t.show("expr", expr)
+                return false
+            },
+        }
+        t.show("expr", expr)
+        t.show("after", after)
+        // Stay clear of the i64 ceiling by more than the largest gap between two
+        // matches of a satisfiable schedule (Feb 29 on one weekday: 14,609 days,
+        // about 1.27e9 seconds), so only impossible schedules can return None.
+        t.assume(after < std.i64.MAX - 2_000_000_000i64)
+        match s.next_after(after) {
+            Option.Some(next) => {
+                if next <= after {
+                    return false
+                }
+                if std.i64.rem_floor(next, 60i64) != 0i64 {
+                    return false
+                }
+                if !s.matches_at(next) {
+                    return false
+                }
+                let start_m: i64 = std.i64.div_floor(after, 60i64) + 1i64
+                let end_m: i64 = next / 60i64
+                let cap: i64 = 600_000i64
+                t.assume(end_m - start_m <= cap)
+                let m: i64 = start_m
+                while m < end_m {
+                    if s.matches_at(m * 60i64) {
+                        return false
+                    }
+                    m = m + 1i64
+                }
+                true
+            },
+            Option.None => s.is_impossible(),
+        }
+    }
+}
+
+test "show renders a canonical expression that round-trips" {
+    assert std.text.show(parse("* * * * *")?) == "* * * * *"
+    assert std.text.show(parse("*/15 * * * *")?) == "0,15,30,45 * * * *"
+    assert std.text.show(parse("0,15,30,45 9-17 * JAN,JUL 1,3,5")?) == "0,15,30,45 9-17 * 1,7 1,3,5"
+    assert std.text.show(parse("0 0 1-31 * 1")?) == "0 0 1-31 * 1"
+    assert std.text.show(parse("0 0 31 2 *")?) == "0 0 31 2 *"
+    assert std.text.show(parse("0 0 */10 * *")?) == "0 0 */10 * *"
+    assert std.text.show(parse("0 0 */15 * MON")?) == "0 0 */15 * 1"
+    assert std.text.show(parse("0 0 */15 * MON-FRI")?) == "0 0 */15 * 1-5"
+    assert std.text.show(parse("0 0 * * */2")?) == "0 0 * * */2"
+    assert std.text.show(parse("0 0 * * */3,1")?) == "0 0 * * */7,1,3,6"
+    assert std.text.show(parse("0 0 */5,3 * *")?) == "0 0 */31,3,6,11,16,21,26,31 * *"
+    assert std.text.show(parse("0 0 * * 5-7")?) == "0 0 * * 0,5-6"
+    assert std.text.show(parse("0 0 * * 5,6")?) == "0 0 * * 5-6"
+    assert std.text.show(parse("0 0 * * 0-7")?) == "0 0 * * 0-6"
+    assert std.text.show(parse("0 0 * * 7")?) == "0 0 * * 0"
+    assert std.text.show(parse("0 0 * 1-12 *")?) == "0 0 * * *"
+    assert std.text.show(parse("*/61 * * * *")?) == "0 * * * *"
+    assert std.text.show(parse("0 0 1 JAN,jul,DEC *")?) == "0 0 1 1,7,12 *"
+    assert parse("* * * * *")? == parse("* * * * *")?
+    // A star flag is preserved only through a `*`-first rendering.
+    let star_dom: Schedule = parse("0 0 */10 * MON")?
+    let plain_dom: Schedule = parse("0 0 1,11,21,31 * MON")?
+    assert std.text.show(star_dom) == "0 0 */10 * 1"
+    assert star_dom != plain_dom
+    assert parse(std.text.show(star_dom))? == star_dom
+    assert parse(std.text.show(plain_dom))? == plain_dom
+}
+
+test "property: show round-trips through parse" {
+    verify.property(name: "cron_show_roundtrip", seed: 11u64, trials: 256u64, shrink_replays: 256u64) { mut t =>
+        let expr: str = "${pick_minute(t.pick(6u64))} ${pick_hour(t.pick(6u64))} ${pick_dom(t.pick(8u64))} ${pick_month(t.pick(7u64))} ${pick_dow(t.pick(7u64))}"
+        let s: Schedule = match try_parse(expr) {
+            Option.Some(v) => v,
+            Option.None => {
+                t.show("expr", expr)
+                return false
+            },
+        }
+        let shown: str = std.text.show(s)
+        t.show("expr", expr)
+        t.show("shown", shown)
+        match try_parse(shown) {
+            Option.Some(back) => back == s && std.text.show(back) == shown,
+            Option.None => false,
+        }
+    }
+}
+
+test "upcoming returns a bounded strictly increasing sequence" {
+    let s: Schedule = parse("*/15 2 * * MON-FRI")?
+    let none: Vec<i64> = s.upcoming(1_709_267_400i64, 0u64)
+    assert none.len() == 0u64
+    let xs: Vec<i64> = s.upcoming(1_709_267_400i64, 3u64)
+    assert xs.len() == 3u64
+    assert xs[0] == 1_709_517_600i64
+    assert xs[1] == 1_709_518_500i64
+    assert xs[2] == 1_709_519_400i64
+    assert s.matches_at(xs[0]) && s.matches_at(xs[1]) && s.matches_at(xs[2])
+    assert xs[0] > 1_709_267_400i64
+    let feb31: Schedule = parse("0 0 31 2 *")?
+    assert feb31.upcoming(0i64, 5u64).len() == 0u64
+    // Near i64.MAX only one more minute fits.
+    let every: Schedule = parse("* * * * *")?
+    let tail: Vec<i64> = every.upcoming(9_223_372_036_854_775_747i64, 5u64)
+    assert tail.len() == 1u64
+    assert tail[0] == 9_223_372_036_854_775_800i64
+}
+
+test "previous_before is strictly before and minute aligned" {
+    let newyear: Schedule = parse("0 0 1 1 *")?
+    assert newyear.previous_before(0i64) == Option.Some(-31_536_000i64)
+    assert newyear.previous_before(1i64) == Option.Some(0i64)
+    assert newyear.previous_before(-1i64) == Option.Some(-31_536_000i64)
+    let dec31: Schedule = parse("0 0 31 12 *")?
+    assert dec31.previous_before(0i64) == Option.Some(-86_400i64)
+    assert parse("*/15 * * * *")?.previous_before(14i64) == Option.Some(0i64)
+    assert parse("*/15 * * * *")?.previous_before(0i64) == Option.Some(-900i64)
+    assert parse("*/15 * * * *")?.previous_before(-1i64) == Option.Some(-900i64)
+    let every: Schedule = parse("* * * * *")?
+    assert every.previous_before(60i64) == Option.Some(0i64)
+    assert every.previous_before(61i64) == Option.Some(60i64)
+    assert every.previous_before(0i64) == Option.Some(-60i64)
+    assert every.previous_before(-60i64) == Option.Some(-120i64)
+    assert every.previous_before(std.i64.MAX) == Option.Some(9_223_372_036_854_775_800i64)
+    assert every.previous_before(std.i64.MIN) == Option.None
+    assert every.previous_before(-9_223_372_036_854_775_799i64) == Option.Some(-9_223_372_036_854_775_800i64)
+    assert every.previous_before(-9_223_372_036_854_775_800i64) == Option.None
+    let feb31: Schedule = parse("0 0 31 2 *")?
+    assert feb31.previous_before(0i64) == Option.None
+    // Around the epoch the two searches agree on the same neighbour pair.
+    let quarter: Schedule = parse("0 0 * * *")?
+    let prev: i64 = match quarter.previous_before(1_709_267_400i64) {
+        Option.Some(v) => v,
+        Option.None => -1i64,
+    }
+    assert prev == 1_709_251_200i64
+    assert quarter.next_after(prev) == Option.Some(1_709_337_600i64)
+}
+
+test "property: previous_before returns the latest matching minute" {
+    verify.property(name: "cron_previous_before", seed: 13u64, trials: 192u64, shrink_replays: 256u64) { mut t =>
+        let expr: str = "${pick_minute(t.pick(6u64))} ${pick_hour(t.pick(6u64))} ${pick_dom(t.pick(8u64))} ${pick_month(t.pick(7u64))} ${pick_dow(t.pick(7u64))}"
+        let span: u64 = t.pick(4u64)
+        let before: i64 = if span == 0u64 {
+            t.int_span(-4_000_000_000i64, 4_000_000_000i64)
+        } else if span == 1u64 {
+            t.int_span(-10_000_000_000_000i64, 10_000_000_000_000i64)
+        } else if span == 2u64 {
+            std.draw.signed_i64(mut t)
+        } else {
+            t.int_span(-62_000_000i64, 2_500_000_000i64)
+        }
+        let s: Schedule = match try_parse(expr) {
+            Option.Some(v) => v,
+            Option.None => {
+                t.show("expr", expr)
+                return false
+            },
+        }
+        t.show("expr", expr)
+        t.show("before", before)
+        // Stay clear of the i64 floor by more than the largest gap between two
+        // matches of a satisfiable schedule (about 1.27e9 seconds).
+        t.assume(before > std.i64.MIN + 2_000_000_000i64)
+        match s.previous_before(before) {
+            Option.Some(prev) => {
+                if prev >= before {
+                    return false
+                }
+                if std.i64.rem_floor(prev, 60i64) != 0i64 {
+                    return false
+                }
+                if !s.matches_at(prev) {
+                    return false
+                }
+                let end_m: i64 = std.i64.div_floor(before - 1i64, 60i64)
+                let start_m: i64 = std.i64.div_floor(prev, 60i64)
+                let cap: i64 = 600_000i64
+                t.assume(end_m - start_m <= cap)
+                let m: i64 = end_m
+                while m > start_m {
+                    if s.matches_at(m * 60i64) {
+                        return false
+                    }
+                    m = m - 1i64
+                }
+                true
+            },
+            Option.None => s.is_impossible(),
+        }
+    }
+}
+
+test "parse error offsets on edge tokens" {
+    expect_err("1, * * * *", ErrorKind.Syntax, Field.Minute, 2)
+    expect_err(",1 * * * *", ErrorKind.Syntax, Field.Minute, 0)
+    expect_err("1-5/0 * * * *", ErrorKind.StepZero, Field.Minute, 4)
+    expect_err("99999999999999999999999999 * * * *", ErrorKind.OutOfRange, Field.Minute, 0)
+    expect_err("1x * * * *", ErrorKind.Syntax, Field.Minute, 1)
+    expect_err("MON * * * *", ErrorKind.Syntax, Field.Minute, 0)
+    expect_err("0 0 * * MON/2", ErrorKind.Syntax, Field.DayOfWeek, 11)
+    expect_err("*/5/2 * * * *", ErrorKind.Syntax, Field.Minute, 3)
+    expect_err("5--7 * * * *", ErrorKind.Syntax, Field.Minute, 2)
+    expect_err("--5 * * * *", ErrorKind.Syntax, Field.Minute, 0)
+    expect_err("1-5/ * * * *", ErrorKind.Syntax, Field.Minute, 4)
+    expect_err("*/18446744073709551616 * * * *", ErrorKind.OutOfRange, Field.Minute, 2)
+    expect_err("*/99999999999999999999999 * * * *", ErrorKind.OutOfRange, Field.Minute, 2)
+    expect_err("0 0 * * 1-5/18446744073709551616", ErrorKind.OutOfRange, Field.DayOfWeek, 12)
+    assert parse("*/18446744073709551615 * * * *")? == parse("0 * * * *")?
+    expect_err("0 0 1,,2 * *", ErrorKind.Syntax, Field.DayOfMonth, 6)
+    expect_err("0 0 * * */0", ErrorKind.StepZero, Field.DayOfWeek, 10)
+    expect_err("0 0 * SMARCH *", ErrorKind.UnknownName, Field.Month, 6)
+    expect_err("0 0 1, 2 * *", ErrorKind.FieldCount, Field.Expression, 11)
+    expect_err("é * * * *", ErrorKind.Syntax, Field.Minute, 0)
+    expect_err("0 0 * * 7/2", ErrorKind.Syntax, Field.DayOfWeek, 9)
+    // Sunday aliases and single-day ranges normalize to the same mask.
+    assert parse("0 0 * * 7-7")? == parse("0 0 * * 0")?
+    assert parse("0 0 * * 7,0")? == parse("0 0 * * 0")?
+    // Tabs, carriage returns, and newlines separate fields.
+    assert parse("0\t0\n*\r* *")? == parse("0 0 * * *")?
+}
+
+test "century leap rules, negative years, and i64 boundaries" {
+    let leap: Schedule = parse("0 0 29 2 *")?
+    // 1896-03-01 -> 1904-02-29 skips 1900; 2096-03-01 -> 2104-02-29 skips 2100.
+    assert leap.next_after(-2_330_035_200i64) == Option.Some(-2_077_747_200i64)
+    assert leap.next_after(3_981_398_400i64) == Option.Some(4_233_686_400i64)
+    assert leap.previous_before(-2_203_891_200i64) == Option.Some(-2_330_121_600i64)
+    assert leap.previous_before(4_107_542_400i64) == Option.Some(3_981_312_000i64)
+    // Year 0 is leap in the proleptic Gregorian calendar: 0000-02-29 = day -719469.
+    assert leap.matches_at(-719_469i64 * 86_400i64)
+    assert !leap.matches_at(-719_468i64 * 86_400i64)
+    assert !leap.matches_at(-719_470i64 * 86_400i64)
+    assert parse("0 0 * * THU")?.matches_at(0i64)
+    assert parse("0 0 * * SAT")?.matches_at(-719_528i64 * 86_400i64)
+    let newyear: Schedule = parse("0 0 1 1 *")?
+    assert newyear.next_after(-719_528i64 * 86_400i64 - 1i64) == Option.Some(-719_528i64 * 86_400i64)
+    assert newyear.previous_before(-719_528i64 * 86_400i64) == Option.Some(-719_893i64 * 86_400i64)
+    let every: Schedule = parse("* * * * *")?
+    assert every.next_after(9_223_372_036_854_775_799i64) == Option.Some(9_223_372_036_854_775_800i64)
+    assert every.next_after(9_223_372_036_854_775_800i64) == Option.None
+    assert every.next_after(std.i64.MAX) == Option.None
+}
+
+test "leap days agree with std.time" {
+    let leap: Schedule = parse("0 0 29 2 *")?
+    let y: i32 = -8i32
+    while y <= 8i32 {
+        if std.time.is_leap(y) {
+            let d: std.time.Date = std.time.date(y, 2u8, 29u8)?
+            let t: i64 = std.time.days_from_civil(d) * 86_400i64
+            assert leap.matches_at(t)
+            assert leap.matches_at(t + 59i64)
+            assert !leap.matches_at(t - 1i64)
+        }
+        y = y + 1i32
+    }
+    let y2: i32 = 1896i32
+    while y2 <= 2104i32 {
+        if std.time.is_leap(y2) {
+            let d: std.time.Date = std.time.date(y2, 2u8, 29u8)?
+            let t: i64 = std.time.days_from_civil(d) * 86_400i64
+            assert leap.matches_at(t)
+            assert leap.next_after(t - 1i64) == Option.Some(t)
+        }
+        y2 = y2 + 1i32
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn assert_against_std_time(z: i64) {
+    let (y, m, d): (i64, i64, i64) = civil_from_days(z)
+    let ref_d: std.time.Date = std.time.civil_from_days(z)
+    assert y == ref_d.year.to_i64()
+    assert m == ref_d.month.to_i64()
+    assert d == ref_d.day.to_i64()
+    assert weekday_of_day(z) == weekday_number(std.time.weekday(ref_d))
+    assert days_from_civil(y, m, d) == z
+    assert std.time.days_from_civil(ref_d) == z
+}
+
+test "civil conversion and weekday agree with std.time" {
+    let anchors: [i64; 9] = [
+        std.time.CIVIL_MIN_DAY,
+        -719_528i64,
+        -719_469i64,
+        -719_162i64,
+        -1i64,
+        0i64,
+        11_016i64,
+        19_786i64,
+        std.time.CIVIL_MAX_DAY,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert_against_std_time(anchors[i])
+        i = i + 1u64
+    }
+    let span: u64 = (std.time.CIVIL_MAX_DAY - std.time.CIVIL_MIN_DAY + 1i64).to_u64()
+    let state: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let k: u64 = 0u64
+    while k < 2000u64 {
+        state = lcg_next(state)
+        let z: i64 = std.time.CIVIL_MIN_DAY + (state % span).to_i64()
+        assert_against_std_time(z)
+        k = k + 1u64
+    }
+}
+
+test "i64 minute extremes stay representable and consistent" {
+    let every: Schedule = parse("* * * * *")?
+    assert every.matches_at(std.i64.MIN)
+    assert every.matches_at(std.i64.MAX)
+    assert !parse("0 0 1 1 *")?.matches_at(std.i64.MAX)
+    // Civil conversion round-trips on the extreme day numbers reached by i64 minute indices.
+    let days: [i64; 6] = [
+        std.i64.div_floor(-153_722_867_280_912_930i64, 1_440i64),
+        -100_000_000_000_000i64,
+        -1_000_000_000_000i64,
+        1_000_000_000_000i64,
+        100_000_000_000_000i64,
+        std.i64.div_floor(153_722_867_280_912_930i64, 1_440i64),
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let z: i64 = days[i]
+        let (y, m, d): (i64, i64, i64) = civil_from_days(z)
+        assert days_from_civil(y, m, d) == z
+        assert m >= 1i64 && m <= 12i64
+        assert d >= 1i64 && d <= 31i64
+        i = i + 1u64
+    }
+}
+
+test "readme example values stay correct" {
+    let s: Schedule = parse("*/15 2 * * MON-FRI")?
+    let now: i64 = 1_709_267_400i64
+    assert s.next_after(now) == Option.Some(1_709_517_600i64)
+    assert s.matches_at(1_709_517_600i64)
+    let slots: Vec<i64> = s.upcoming(now, 3u64)
+    assert slots.len() == 3u64
+    assert slots[0] == 1_709_517_600i64
+    assert slots[1] == 1_709_518_500i64
+    assert slots[2] == 1_709_519_400i64
+    assert s.previous_before(now) == Option.Some(1_709_261_100i64)
+    let text: str = std.text.show(s)
+    assert text == "0,15,30,45 2 * * 1-5"
+    assert parse(text)? == s
+}
+
+test "Schedule is hashable and usable as a map key" {
+    let a: Schedule = parse("*/15 * * * *")?
+    let b: Schedule = parse("0,15,30,45 * * * *")?
+    let c: Schedule = parse("0 0 * * MON")?
+    let m: std.Map<Schedule, i64> = std.Map.new<Schedule, i64>()
+    let _: u64 = m.put(a, 10i64)
+    let _: u64 = m.put(b, 20i64)
+    let _: u64 = m.put(c, 30i64)
+    assert m.len() == 2u64
+    assert m.get(a)? == 20i64
+    assert m.get(c)? == 30i64
+}
+
+test "matches accepts a civil DateTime and ignores seconds and nanos" {
+    let s: Schedule = parse("15 2 4 3 *")?
+    let at: std.time.DateTime = std.time.at_offset(std.time.parse_rfc3339("2024-03-04T02:15:59.999999999Z")?, 0i64)
+    assert s.matches(at)
+    assert s.matches_at(1_709_518_500i64)
+    let wrong_min: std.time.DateTime = std.time.at_offset(std.time.parse_rfc3339("2024-03-04T02:16:00Z")?, 0i64)
+    assert !s.matches(wrong_min)
+    let wrong_day: std.time.DateTime = std.time.at_offset(std.time.parse_rfc3339("2024-03-05T02:15:00Z")?, 0i64)
+    assert !s.matches(wrong_day)
+    let mon: Schedule = parse("0 0 * * MON")?
+    assert mon.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-05T00:00:00Z")?, 0i64))
+    assert !mon.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-06T00:00:00Z")?, 0i64))
+    // Union day rule: day 31 OR Monday in February.
+    let union_s: Schedule = parse("0 0 31 2 MON")?
+    assert union_s.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-05T00:00:00Z")?, 0i64))
+    assert !union_s.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-06T00:00:00Z")?, 0i64))
+    assert !union_s.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-29T00:00:00Z")?, 0i64))
+    // AND rule: day 5 in February with a starred weekday field.
+    let and_s: Schedule = parse("0 0 5 2 *")?
+    assert and_s.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-05T00:00:00Z")?, 0i64))
+    assert !and_s.matches(std.time.at_offset(std.time.parse_rfc3339("2024-02-12T00:00:00Z")?, 0i64))
+}
+
+test "is_impossible classifies every date combination" {
+    assert !parse("* * * * *")?.is_impossible()
+    assert parse("0 0 31 2 *")?.is_impossible()
+    assert parse("0 0 31 2 */2")?.is_impossible()
+    assert parse("0 0 31 2,4,6,9,11 *")?.is_impossible()
+    assert !parse("0 0 31 DEC *")?.is_impossible()
+    assert parse("0 0 30 2 *")?.is_impossible()
+    assert parse("0 0 31 4,6,9,11 *")?.is_impossible()
+    assert parse("0 0 31 9,11 *")?.is_impossible()
+    assert !parse("0 0 31 2 MON")?.is_impossible()
+    assert !parse("0 0 31 * MON")?.is_impossible()
+    assert !parse("0 0 30 2 MON")?.is_impossible()
+    assert !parse("0 0 30 4 *")?.is_impossible()
+    assert !parse("0 0 31 4,7 *")?.is_impossible()
+    assert !parse("0 0 29 2 *")?.is_impossible()
+    assert !parse("0 0 */10 2 MON")?.is_impossible()
+    let di: u64 = 0u64
+    while di < 8u64 {
+        let mi: u64 = 0u64
+        while mi < 7u64 {
+            let wi: u64 = 0u64
+            while wi < 7u64 {
+                let expr: str = "0 0 ${pick_dom(di)} ${pick_month(mi)} ${pick_dow(wi)}"
+                let s: Schedule = parse(expr)?
+                let impossible: bool = s.is_impossible()
+                assert impossible == (s.next_after(0i64) == Option.None)
+                assert impossible == (s.previous_before(0i64) == Option.None)
+                wi = wi + 1u64
+            }
+            mi = mi + 1u64
+        }
+        di = di + 1u64
+    }
+}
+
+test "searches stop at representable day bounds" {
+    let late: Schedule = parse("59 23 * * *")?
+    assert late.next_after(9_223_372_036_854_774_807i64) == Option.None
+    assert parse("0 16 * * *")?.next_after(9_223_372_036_854_775_740i64) == Option.None
+    let early: Schedule = parse("0 0 * * *")?
+    assert early.previous_before(-9_223_372_036_854_774_808i64) == Option.None
+    let feb31: Schedule = parse("0 0 31 2 *")?
+    assert feb31.next_after(0i64) == Option.None
+    assert feb31.previous_before(0i64) == Option.None
+    assert feb31.upcoming(0i64, 5u64).len() == 0u64
+}
