@@ -16,7 +16,8 @@ deps: [
 ]
 ```
 
-Or: `blood pkg add github:MRX-72/blood-cron@v0.1.0`, then `blood pkg lock`.
+Or: `blood pkg add github:MRX-72/blood-cron@v0.1.0 --name cron`, then `blood pkg lock`.
+(`--name cron` is needed because the repository name is not a valid package name.)
 
 ## API
 
